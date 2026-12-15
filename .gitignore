@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.venv/
+# scanner output
+*.ocsf.json
+output/
+auth.json

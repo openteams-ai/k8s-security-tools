@@ -25,6 +25,7 @@ jobs:
           persist-credentials: true
 
       - name: Refresh table from GitHub
+        shell: bash   # runs with -eo pipefail, so a script failure isn't hidden by tee
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/update-status.py | tee -a "$GITHUB_STEP_SUMMARY"

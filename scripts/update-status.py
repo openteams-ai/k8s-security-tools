@@ -26,6 +26,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -53,22 +54,47 @@ def token() -> str:
 TOKEN = token()
 
 
-def api(path: str):
+class FetchError(Exception):
+    pass
+
+
+def api(path: str, attempts: int = 4):
     req = urllib.request.Request(
         f"https://api.github.com/{path}",
         headers={"Authorization": f"Bearer {TOKEN}", "Accept": "application/vnd.github+json",
                  "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "k8s-security-status"},
     )
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            return json.load(r)
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            return None
-        raise
+    for attempt in range(attempts):
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None
+            body = e.read().decode(errors="replace")[:200]
+            # 403/429 here is almost always a (secondary) rate limit: back off and retry.
+            if e.code in (403, 429) and attempt < attempts - 1:
+                wait = int(e.headers.get("Retry-After") or 0)
+                if not wait and e.headers.get("X-RateLimit-Remaining") == "0":
+                    wait = int(e.headers.get("X-RateLimit-Reset", "0")) - int(time.time())
+                time.sleep(min(max(wait, 5 * 2 ** attempt), 120))
+                continue
+            raise FetchError(f"HTTP {e.code} on {path}: {body}") from None
+        except (urllib.error.URLError, TimeoutError) as e:
+            if attempt < attempts - 1:
+                time.sleep(5 * 2 ** attempt)
+                continue
+            raise FetchError(f"{path}: {e}") from None
 
 
 def fetch(repo: str) -> dict:
+    try:
+        return _fetch(repo)
+    except FetchError as e:
+        return {"repo": repo, "error": str(e)}
+
+
+def _fetch(repo: str) -> dict:
     info = api(f"repos/{repo}")
     if info is None:
         return {"repo": repo, "missing": True}
@@ -110,10 +136,10 @@ def main() -> int:
     lines = README.read_text().splitlines()
 
     repos = sorted({m.group(1) for l in lines if l.startswith("| ") and (m := LINK.search(split_row(l)[0] if split_row(l) else ""))})
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    with ThreadPoolExecutor(max_workers=4) as pool:
         data = {d["repo"]: d for d in pool.map(fetch, repos)}
 
-    out, header, changes, attention = [], None, [], []
+    out, header, changes, attention, errors = [], None, [], [], []
     for line in lines:
         if not line.startswith("|"):
             header = None if not line.strip() else header
@@ -139,6 +165,8 @@ def main() -> int:
             row["Last release"] = row["Last release"] or "n/a"
             row["Last commit"] = row["Last commit"] or "n/a"
             row["Stars"] = row["Stars"] or "n/a"
+        elif data[m.group(1)].get("error"):
+            errors.append(f"{name}: {data[m.group(1)]['error']} (row left unchanged)")
         elif data[m.group(1)].get("missing"):
             attention.append(f"{name}: github.com/{m.group(1)} not found (deleted or private?)")
         else:
@@ -165,12 +193,17 @@ def main() -> int:
         print("  attention: " + a)
         if IN_ACTIONS:
             print(f"::warning title=Tool status::{a}")
-    if not changes and not attention:
+    for e in errors:
+        print("  error:     " + e)
+        if IN_ACTIONS:
+            print(f"::error title=Tool status::{e}")
+    if not changes and not attention and not errors:
         print("  No status changes.")
     if not dry:
         README.write_text(text)
         print(f"Wrote {README.name}.")
-    return 0
+    # Partial results are still written; fail only if most lookups failed.
+    return 1 if errors and len(errors) > len(repos) // 2 else 0
 
 
 if __name__ == "__main__":
